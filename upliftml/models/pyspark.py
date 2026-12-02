@@ -4,7 +4,26 @@ import pyspark
 import pyspark.sql.functions as F
 from pyspark.ml.linalg import Vectors, VectorUDT
 from pyspark.sql.functions import udf
-from pyspark.sql.types import FloatType
+from pyspark.sql.types import DoubleType, FloatType
+
+_FOLD_COLNAME = "rlearner_fold"
+_TREATMENT_INDICATOR_COLNAME = "rlearner_treatment_indicator"
+
+
+def _add_score_column(df: pyspark.sql.DataFrame, colname: str) -> pyspark.sql.DataFrame:
+    """Adds a column with the predicted probability of the positive class for classifiers or the predicted value for regressors.
+
+    Args:
+        df (pyspark.sql.DataFrame): a dataframe with the output columns of a fitted pyspark.ml model
+        colname (str): the name of the column to add
+
+    Returns:
+        df (pyspark.sql.DataFrame): the dataframe with the additional column
+    """
+
+    if "probability" in df.columns:
+        return df.withColumn(colname, udf(lambda value: value[1].item(), DoubleType())("probability"))
+    return df.withColumn(colname, F.col("prediction").cast("double"))
 
 
 class SLearnerEstimator:
@@ -334,6 +353,179 @@ class XLearnerEstimator:
         )
 
         return df.select([*df_cols, "D"])
+
+
+class RLearnerEstimator:
+    """Estimates treatment effect in two stages:
+    1. Using cross-fitting, on the training set train a marginal target estimator to get scores Y_hat and a propensity estimator to get scores T_hat, calculate the residuals on the held-out fold.
+    2. Train a final estimator on the residuals: tau = E[(Y- Y_hat) / (T - T_hat) | X] using (T - T_hat)^2 as weights.
+
+    R-learner was proposed in Nie and Wager (2019) (https://arxiv.org/abs/1712.04912).
+    """
+
+    def __init__(
+        self,
+        target_model_class: Any,
+        target_model_params: Dict,
+        final_model_class: Any,
+        final_model_params: Dict,
+        predictors_colname: str = "features",
+        propensity_model_class: Any = None,
+        propensity_model_params: Optional[Dict] = None,
+        treatment_colname: str = "treatment",
+        target_colname: str = "outcome",
+        treatment_value: int = 1,
+        control_value: int = 0,
+        fold_colname: Optional[str] = None,
+        n_folds: Optional[int] = None,
+        output_colname: str = "score",
+    ):
+
+        """Initializes the R-learner.
+
+        Args:
+            target_model_class (pyspark.ml): the model class to instantiate the marginal target estimator
+            target_model_params (dict): parameters and their values for the marginal target estimator
+            final_model_class (pyspark.ml): the model class to instantiate the final (second stage) model. The model must be a regressor that supports instance weights.
+            final_model_params (dict): parameters and their values for the final (second stage) model
+            predictors_colname (str, optional): the column name that contains the assembled predictor vector (used in all of the submodels)
+            propensity_model_class (pyspark.ml, optional): the model class to instantiate the propensity model. If None, propensity will be estimated as the overall proportion of treated users in the training folds.
+            propensity_model_params (dict, optional): parameters and their values for the propensity model. Not used if <propensity_model_class> is None.
+            treatment_colname (str, optional): the column name that contains the treatment indicators
+            target_colname (str, optional): the column name that contains the target
+            treatment_value (str or int, optional): the value in column <treatment_colname> that refers to the treatment group
+            control_value (str or int, optional): the value in column <treatment_colname> that refers to the control group
+            fold_colname (str, optional): name of the column that contains the fold assignments. If neither fold_colname nor n_folds is specified, a simple cross-fitting will be performed by splitting the data into two.
+            n_folds (int, optional): the number of folds to split the data into for cross-fitting purposes. If neither fold_colname nor n_folds is specified, a simple cross-fitting will be performed by splitting the data into two.
+            output_colname (str, optional): the column name for the estimator output
+        """
+
+        self.target_model_class = target_model_class
+        self.target_model_params = {
+            **target_model_params,
+            "featuresCol": predictors_colname,
+            "labelCol": target_colname,
+        }
+        self.propensity_model_class = propensity_model_class
+        self.propensity_model_params = propensity_model_params
+        self.model_final = final_model_class(
+            **{
+                **final_model_params,
+                "featuresCol": predictors_colname,
+                "labelCol": "residual_target",
+                "weightCol": "weight",
+            }
+        )
+
+        self.predictors_colname = predictors_colname
+        self.treatment_colname = treatment_colname
+        self.target_colname = target_colname
+        self.treatment_value = treatment_value
+        self.control_value = control_value
+        self.fold_colname = fold_colname
+        self.n_folds = n_folds
+        self.output_colname = output_colname
+
+        if self.fold_colname is None and self.n_folds is None:
+            self.n_folds = 2
+
+        if self.fold_colname is None and self.n_folds is not None and self.n_folds < 2:
+            raise ValueError("n_folds must be at least 2")
+
+    def fit(self, df_train: pyspark.sql.DataFrame, df_val: Optional[Any] = None) -> None:
+        """Trains the R-learner.
+
+        Args:
+            df_train (pyspark.sql.DataFrame): a dataframe containing the treatment indicators, the observed outcomes, and predictors
+            df_val (pyspark.sql.DataFrame, optional): a dataframe containing the treatment indicators, the observed outcomes, and predictors. If provided, it is used as an additional fold for cross-fitting.
+        """
+
+        df_train = df_train.withColumn(
+            _TREATMENT_INDICATOR_COLNAME,
+            F.when(F.col(self.treatment_colname) == self.treatment_value, 1.0).otherwise(0.0),
+        )
+
+        fold_colname = self.fold_colname
+        if fold_colname is None:
+            fold_colname = _FOLD_COLNAME
+            df_train = df_train.withColumn(fold_colname, F.floor(F.rand(seed=42) * self.n_folds).cast("int"))
+
+        if df_val is not None:
+            df_val = df_val.withColumn(
+                _TREATMENT_INDICATOR_COLNAME,
+                F.when(F.col(self.treatment_colname) == self.treatment_value, 1.0).otherwise(0.0),
+            )
+            val_fold = df_train.agg(F.max(fold_colname)).first()[0] + 1
+            df_train = df_train.unionByName(df_val.withColumn(fold_colname, F.lit(val_fold)))
+
+        folds = [row[0] for row in df_train.select(fold_colname).distinct().collect()]
+
+        final_train = None
+        for fold in folds:
+            residuals = self._get_residual_targets(
+                df_train.filter(F.col(fold_colname) != fold), df_train.filter(F.col(fold_colname) == fold)
+            )
+            final_train = residuals if final_train is None else final_train.unionByName(residuals)
+
+        self.model_final = self.model_final.fit(final_train)
+
+    def predict(self, df: pyspark.sql.DataFrame) -> pyspark.sql.DataFrame:
+        """Applies the R-learner and returns treatment effect predictions.
+
+        Args:
+            df (pyspark.sql.DataFrame): a dataframe containing predictors
+
+        Returns:
+            df (pyspark.sql.DataFrame): a dataframe containing treatment effect predictions
+        """
+
+        df_cols = df.columns
+        df = self.model_final.transform(df).withColumnRenamed("prediction", self.output_colname)
+
+        return df.select([*df_cols, self.output_colname])
+
+    def _get_residual_targets(
+        self, df_train: pyspark.sql.DataFrame, df_val: pyspark.sql.DataFrame
+    ) -> pyspark.sql.DataFrame:
+        """Trains the first stage models on the train set, applies them to the val set, and returns the residual targets and weights.
+
+        Args:
+            df_train (pyspark.sql.DataFrame): a dataframe containing the treatment indicators, the observed outcomes, and predictors
+            df_val (pyspark.sql.DataFrame): a dataframe containing the treatment indicators, the observed outcomes, and predictors
+
+        Returns:
+            df (pyspark.sql.DataFrame): a dataframe containing the predictors, residual targets, and weights
+        """
+
+        df_val_cols = df_val.columns
+
+        model_y = self.target_model_class(**self.target_model_params).fit(df_train)
+        df_val = _add_score_column(model_y.transform(df_val), "target_hat").select([*df_val_cols, "target_hat"])
+
+        if self.propensity_model_class is None:
+            propensity = df_train.agg(F.avg(_TREATMENT_INDICATOR_COLNAME)).first()[0]
+            df_val = df_val.withColumn("treatment_hat", F.lit(propensity))
+        else:
+            propensity_model = PropensityEstimator(
+                self.propensity_model_class,
+                dict(self.propensity_model_params or {}),
+                self.predictors_colname,
+                _TREATMENT_INDICATOR_COLNAME,
+                1,
+                0,
+                "treatment_hat",
+            )
+            propensity_model.fit(df_train)
+            df_val = propensity_model.predict(df_val)
+
+        df_val = df_val.withColumn("residual_treatment", F.col(_TREATMENT_INDICATOR_COLNAME) - F.col("treatment_hat"))
+        df_val = df_val.filter(F.col("residual_treatment") != 0)
+
+        return df_val.select(
+            self.predictors_colname,
+            ((F.col(self.target_colname) - F.col("target_hat")) / F.col("residual_treatment")).alias("residual_target"),
+            (F.col("residual_treatment") ** 2).alias("weight"),
+        )
 
 
 class CVTEstimator:
